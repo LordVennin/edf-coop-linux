@@ -10,6 +10,41 @@ Online stability mods for the EARTH DEFENSE FORCE series. Currently supported: *
 >
 > **Status: experimental.** 900+ automated tests pass; auto direct connect and the disconnect grace period have been verified in real four-player online play (0.3.2: every player connected directly, and 7 connection drops were hidden from the game). If something goes wrong, please open an [Issue](https://github.com/hajisensai/edf-coop-stable/issues) with your log attached.
 
+> **Linux copy.** This repository is a copy of [hajisensai/edf-coop-stable](https://github.com/hajisensai/edf-coop-stable) (2.10.0) with a Linux installer added: `install.sh` / `uninstall.sh`. See [Install on Linux](#install-on-linux-linux-mint-steam--proton). The plugin's source is unchanged.
+
+## Install on Linux (Linux Mint, Steam + Proton)
+
+On Linux the game runs through Proton, and the plugin (`EDF6Coop.dll`) runs inside the game, so it stays a Windows DLL: there is nothing to port. What does not run on Linux is the Windows installer (`INSTALL.bat`); `install.sh` does the same job.
+
+1. Start EARTH DEFENSE FORCE 6 from Steam once (so that it is installed and Proton has set it up), then quit it.
+2. Get this repository and run the installer:
+
+   ```bash
+   git clone https://github.com/LordVennin/edf-coop-linux.git
+   ```
+
+   ```bash
+   cd edf-coop-linux && ./install.sh
+   ```
+
+   It finds the game in your Steam library (native, Flatpak or Snap Steam, other drives included), downloads the latest official release from [hajisensai/edf-coop-stable](https://github.com/hajisensai/edf-coop-stable/releases/latest), checks it against the release's SHA-256, and copies `Mods/Plugins/EDF6Coop.dll` and EDFModLoader (`winmm.dll`) into the game folder, with the same rules as the Windows installer (an existing `winmm.dll` is only replaced when it is the official v1.0.10 one; old `EDF6DirectNet.dll` / `EDF6MultiSlot.dll` are renamed to `.disabled`). It needs `wget` or `curl`, and `unzip` or `python3`; Linux Mint has them.
+3. **Set the Steam launch option** (once). Proton uses its own built-in `winmm.dll` unless told otherwise, and then the mod loader never starts. In Steam: right-click the game → Properties → General → Launch Options, and paste:
+
+   ```
+   WINEDLLOVERRIDES="winmm=n,b" %command%
+   ```
+
+4. Start the game from Steam. `Mods/Plugins/EDF6Coop.log` in the game folder should begin with `==== EDF6Coop x.y.z ====`. No log means the launch option is not set.
+
+Other ways to run it: `./install.sh --zip EDF6Coop-2.10.0.zip` (a release zip you downloaded yourself), `./install.sh --version 2.10.0`, `./install.sh --game-dir "/path/to/EARTH DEFENSE FORCE 6"`, and `./uninstall.sh`.
+
+Differences from Windows:
+
+- `EDF6Coop_AllowFirewall.bat` is not installed. To host a direct-connect room (`Mode=host`) with a firewall on: `sudo ufw allow 27015/udp` (your `ListenPort`). Linux Mint's firewall is off by default.
+- `uninstall.sh` does not remove the UPnP mapping from the router; it tells you the port if the plugin made one.
+- The plugin updates itself inside the game as on Windows (signed releases from the original repository).
+- Building `EDF6Coop.dll` itself still needs the Microsoft C++ toolchain (see [Build](#build)); `install.sh` uses a build in `multislot/dist/` when there is one, otherwise the official release.
+
 ## Room sizes and the old plugins
 
 There is one package for everyone: `EDF6Coop-<version>.zip`. Every install has memory for 32 players; the **host** picks the room size in the game. On a menu screen outside a room press **F2** (or click the left stick) to cycle OFF -> 8 -> 10 -> 12 -> 16 -> 24 -> 32 -> OFF; the lower left of the menu shows e.g. `F2/LS 12Player MOD :ON` or `F2/LS Player MOD :OFF`. The choice is saved as `RoomSize=` under `[MultiSlot]` in `EDF6Coop.ini` (`0` = normal 4-player room, `5`..`32` = MultiSlot room of that size; an old `EightPlayerRooms=1` is read as `RoomSize=8` and replaced on the next save). OFF creates a normal 4-player room that anyone can join, with or without the mod. ON creates a MultiSlot room of the chosen size, visible only to EDF6Coop 2.3.0 or newer. Whatever the setting, the room list shows both normal rooms and MultiSlot rooms of every size; a guest can join any size, and a room keeps the size it was created with. **16, 24 and 32 players have only been checked offline with ghost players**, not yet in real online play with that many people. Rooms of 24 and 32 have no in-game voice chat: Epic allows a voice chat room only up to 16 players. The bigger the room, the more upload bandwidth the host needs: with the direct link every player's data goes through the host.
