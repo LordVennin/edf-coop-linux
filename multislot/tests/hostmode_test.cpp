@@ -1,0 +1,482 @@
+// Host mode against a fake game: the room create/update handlers with both settings, the menu label
+// choice, and the menu frame update with stand-ins for the three HUiLayout/HUiTextField functions it calls
+// (component index by name, text component by index, set text) reached through jumps at their RVAs.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <string>
+#include <vector>
+
+#include "../src/hostmode.h"
+#include "../src/lobbystate.h"
+#include "../src/updatecheck.h"
+#include "../src/patches.h"
+
+using namespace multislot;
+
+namespace {
+
+int failures = 0;
+
+void Check(bool condition, const char* what) {
+    if (!condition) {
+        ++failures;
+        std::printf("FAIL: %s\n", what);
+    }
+}
+
+std::uint64_t Address(const void* p) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p)); }
+
+constexpr std::uint32_t kComponentIndex = 0x839600;
+constexpr std::uint32_t kTextComponent = 0x8859C0;
+constexpr std::uint32_t kSetText = 0x863690;
+
+struct FakeControl;
+struct FakeControlVtable {
+    void(__fastcall* destroy)(FakeControl*);
+    void(__fastcall* deleteThis)(FakeControl*);
+};
+struct FakeControl {
+    FakeControlVtable* vtable;
+    long uses;
+    long weaks;
+};
+int destroyed = 0;
+void __fastcall FakeDestroy(FakeControl*) { ++destroyed; }
+void __fastcall FakeDelete(FakeControl*) {}
+FakeControlVtable controlVtable{&FakeDestroy, &FakeDelete};
+FakeControl fieldControl{&controlVtable, 1, 1};
+int fieldObject = 0;
+
+struct ShortName {
+    wchar_t text[8];
+    std::uint64_t size;
+    std::uint64_t capacity;
+};
+struct FakeShared {
+    void* object;
+    FakeControl* control;
+};
+
+int indexResult = 3;
+int indexCalls = 0;
+std::wstring lookedUp;
+void* lookupFrame = nullptr;
+int __fastcall FakeIndex(void* frame, const ShortName* name) {
+    ++indexCalls;
+    lookupFrame = frame;
+    lookedUp.assign(name->text, static_cast<std::size_t>(name->size));
+    return indexResult;
+}
+
+int requestedIndex = -1;
+FakeShared* __fastcall FakeTextComponent(void*, FakeShared* out, int index) {
+    requestedIndex = index;
+    InterlockedIncrement(&fieldControl.uses);
+    out->object = &fieldObject;
+    out->control = &fieldControl;
+    return out;
+}
+
+int setTextCalls = 0;
+std::wstring shown;
+void __fastcall FakeSetText(void* field, const wchar_t* text) {
+    if (field == &fieldObject) {
+        ++setTextCalls;
+        shown = text;
+    }
+}
+
+void JumpTo(unsigned char* at, void* target) {
+    const unsigned char stub[] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};  // mov rax, imm64; jmp rax
+    std::memcpy(at, stub, sizeof(stub));
+    const std::uint64_t address = Address(target);
+    std::memcpy(at + 2, &address, 8);
+}
+
+std::uint64_t Stack64(const std::uint8_t* at) {
+    std::uint64_t value = 0;
+    std::memcpy(&value, at, 8);
+    return value;
+}
+
+MenuContext Menu(bool inRoom, bool host) {
+    MenuContext context{};
+    context.inRoom = inRoom;
+    context.roomHost = host;
+    context.hostModeHint = L"F2/LS";
+    return context;
+}
+
+// The room object the room update runs on (r13): EOS_HLobby at +0x20, the local user at +0x60 and the lobby id,
+// a std::string, at +0x68 (lobbystate.cpp). The test runs without the EOS SDK, so EOS has no copy of any lobby.
+struct FakeRoom {
+    alignas(8) unsigned char bytes[0x90]{};
+    explicit FakeRoom(const char* id) {
+        const std::uintptr_t lobby = 0x10, user = 0x20;
+        const std::uint64_t size = std::strlen(id), capacity = 15;
+        std::memcpy(bytes + 0x20, &lobby, 8);
+        std::memcpy(bytes + 0x60, &user, 8);
+        std::memcpy(bytes + 0x68, id, size);
+        std::memcpy(bytes + 0x78, &size, 8);
+        std::memcpy(bytes + 0x80, &capacity, 8);
+    }
+    std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(bytes)); }
+};
+
+// "12Player MOD :ON" for a room size, "Player MOD :OFF" for none.
+std::wstring Size(int size) { return size ? std::to_wstring(size) + L"Player MOD :ON" : L"Player MOD :OFF"; }
+
+std::wstring Compose(const MenuContext& context, int setting, int created) {
+    wchar_t text[kLabelChars]{};
+    ComposeLabel(context, setting, created, text, kLabelChars);
+    return text;
+}
+
+}  // namespace
+
+
+int main() {
+    const std::size_t imageSize = 0x900000;
+    auto* image = static_cast<unsigned char*>(VirtualAlloc(nullptr, imageSize, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    Check(image != nullptr, "fake image");
+    if (!image) return 1;
+    JumpTo(image + kComponentIndex, reinterpret_cast<void*>(&FakeIndex));
+    JumpTo(image + kTextComponent, reinterpret_cast<void*>(&FakeTextComponent));
+    JumpTo(image + kSetText, reinterpret_cast<void*>(&FakeSetText));
+
+    for (const auto& hook : HostModeHooks()) Check(HostModeHookHandler(hook.rva) != nullptr, hook.name);
+    Check(HostModeHookHandler(0x1234) == nullptr, "unknown site has no handler");
+
+    // F2 steps through the sizes and back to OFF; a size from the INI between two steps goes on to the next one.
+    Check(NextRoomSize(0) == 8 && NextRoomSize(8) == 10 && NextRoomSize(10) == 12 && NextRoomSize(12) == 16 &&
+              NextRoomSize(16) == 24 && NextRoomSize(24) == 32 && NextRoomSize(32) == 48 && NextRoomSize(48) == 64 &&
+              NextRoomSize(64) == 128 && NextRoomSize(128) == 256 && NextRoomSize(256) == 512 &&
+              NextRoomSize(512) == 1024 && NextRoomSize(1024) == 0 && NextRoomSize(20) == 24 && NextRoomSize(3) == 8,
+          "F2 steps OFF/8/10/12/16/24/32/48/64/128/256/512/1024");
+    Check(ValidRoomSize(0) && ValidRoomSize(2) && ValidRoomSize(3) && ValidRoomSize(4) && ValidRoomSize(5) &&
+              ValidRoomSize(9) && ValidRoomSize(100) && ValidRoomSize(kMaxPlayers) && !ValidRoomSize(1) &&
+              !ValidRoomSize(kMaxPlayers + 1) && !ValidRoomSize(-1),
+          "the INI may hold OFF or any size of 2..1024");
+    Check(EosLobbyCapacity(0) == 4 && EosLobbyCapacity(3) == 3 && EosLobbyCapacity(64) == 64 && EosLobbyCapacity(65) == 64 &&
+              EosLobbyCapacity(1024) == 64 && SteamLobbyCapacity(0) == 4 && SteamLobbyCapacity(200) == 200 &&
+              SteamLobbyCapacity(1024) == 250,
+          "lobby capacities: the room size, at most what EOS (64) and Steam (250) hold");
+    InitHostMode(image, nullptr, kMaxPlayers + 1, VK_F2, 0xB0, L"F2/LS");
+    Check(HostRoomSize() == 0, "a size no room can have hosts normal rooms");
+
+    // OFF: normal rooms, byte for byte what the game stores (Steam lobby first, then the EOS lobby).
+    InitHostMode(image, nullptr, 0, VK_F2, 0xB0, L"F2/LS");
+    std::uint8_t frameMemory[0x100]{};
+    CpuContext steam{};
+    steam.r8 = 0xDEAD;
+    HostModeHookHandler(0x7435F7)(&steam);
+    Check(steam.r8 == 4, "OFF: Steam lobby created for 4");
+    CpuContext create{};
+    create.rbp = Address(frameMemory + 0x80);
+    std::uint64_t four = 4;
+    std::memcpy(frameMemory + 0x20, &four, 8);
+    HostModeHookHandler(0x742A9D)(&create);
+    Check(Stack64(frameMemory + 0x20) == 4 && CreatedRoomSize() == 0, "OFF: lobby created for 4");
+    const std::int32_t voiceOn = 1;
+    std::memcpy(frameMemory + 0x3C, &voiceOn, sizeof(voiceOn));
+    HostModeHookHandler(0x742AF3)(&create);
+    std::int32_t voice = 0;
+    std::memcpy(&voice, frameMemory + 0x3C, sizeof(voice));
+    Check(voice == 1, "OFF: the game's voice chat room is left alone");
+    CpuContext update{};
+    update.rdx = 0xDEAD;
+    HostModeHookHandler(0x749C91)(&update);
+    Check(update.rdx == 4, "OFF: room update keeps 4 slots");
+    const std::pair<std::uint32_t, std::uint64_t> kinds[] = {{0x749CBF, 0x93}, {0x749CC6, 0x92}, {0x749CCD, 0x94}, {0x749CD4, 0x91}};
+    for (const auto& kind : kinds) {
+        CpuContext publish{};
+        HostModeHookHandler(kind.first)(&publish);
+        Check(publish.rbx == kind.second, "OFF: vanilla SEARCH_TYPE is published");
+    }
+    const std::pair<std::uint32_t, std::uint64_t> ranges[] = {{0x74AC69, 0x93}, {0x74AC74, 0x92}, {0x74AC7F, 0x94}, {0x74AC8A, 0x91}};
+    for (const auto& range : ranges) {
+        CpuContext search{};
+        HostModeHookHandler(range.first)(&search);
+        Check(search.rax == ((range.second << 32) | (2 * kSearchTypeCenter - range.second)),
+              "OFF: the room search lists normal and MultiSlot rooms of the kind");
+    }
+
+    // ON at every size: that many slots in both lobbies (at most what each holds), and the one search range of the
+    // 1024-slot family.
+    std::vector<int> sizes(std::begin(kRoomSizes), std::end(kRoomSizes));
+    sizes.insert(sizes.end(), {2, 3, 4, 5, 63, 65, 251});
+    for (const int size : sizes) {
+        InitHostMode(image, nullptr, size, VK_F2, 0xB0, L"F2/LS");
+        steam.r8 = 0xDEAD;
+        HostModeHookHandler(0x7435F7)(&steam);
+        Check(steam.r8 == static_cast<std::uint64_t>(size < 250 ? size : 250) && CreatedRoomSize() == size,
+              "ON: Steam lobby created for the room size");
+        HostModeHookHandler(0x742A9D)(&create);
+        Check(Stack64(frameMemory + 0x20) == static_cast<std::uint64_t>(size < 64 ? size : 64) && CreatedRoomSize() == size,
+              "ON: EOS lobby created for the room size");
+        // The voice chat setting on: bEnableRTCRoom [rbp-0x44] = 1, LocalRTCOptions [rbp-0x40] set.
+        const std::int32_t rtcOn = 1;
+        const std::uint64_t rtcOptions = 0xABCD;
+        std::memcpy(frameMemory + 0x3C, &rtcOn, sizeof(rtcOn));
+        std::memcpy(frameMemory + 0x40, &rtcOptions, sizeof(rtcOptions));
+        HostModeHookHandler(0x742AF3)(&create);
+        std::int32_t rtc = 0;
+        std::memcpy(&rtc, frameMemory + 0x3C, sizeof(rtc));
+        if (size > kVoiceRoomMaxPlayers)
+            Check(rtc == 0 && Stack64(frameMemory + 0x40) == 0, "ON: a room above Epic's voice room limit is created without one");
+        else
+            Check(rtc == 1 && Stack64(frameMemory + 0x40) == rtcOptions, "ON: a room up to 16 keeps the game's voice chat room");
+        for (const auto& range : ranges) {
+            CpuContext search{};
+            HostModeHookHandler(range.first)(&search);
+            Check(search.rax == ((range.second << 32) | (2 * kSearchTypeCenter - range.second)),
+                  "ON: the room search lists the same rooms as OFF");
+        }
+    }
+
+    // A room of twelve keeps its size after F2.
+    constexpr int kSize = 12;
+    InitHostMode(image, nullptr, kSize, VK_F2, 0xB0, L"F2/LS");
+    HostModeHookHandler(0x7435F7)(&steam);
+    HostModeHookHandler(0x742A9D)(&create);
+    // EOS created it (lobbystate.cpp sees the completion); its updates keep what it was created as.
+    const FakeRoom created("lobby-on");
+    NoteLobbyEntered(reinterpret_cast<void*>(0x10), reinterpret_cast<const void*>(0x20), "lobby-on",
+                     static_cast<std::uint32_t>(kSize));
+    update.r13 = created.Address();
+    for (const auto& kind : kinds) {
+        CpuContext publish{};
+        publish.r13 = created.Address();
+        HostModeHookHandler(kind.first)(&publish);
+        Check(publish.rbx == 2 * kSearchTypeCenter - kind.second && publish.rbx >= 2 * kSearchTypeCenter - 0x94 &&
+                  publish.rbx <= 2 * kSearchTypeCenter - 0x91,
+              "ON: mirrored SEARCH_TYPE is published");
+    }
+    const MenuContext outside = Menu(false, false);
+    UpdateMenuFrame(nullptr, false, outside);
+    UpdateMenuFrame(nullptr, true, outside);  // F2 outside a room: 12 -> 16
+    Check(HostRoomSize() == 16 && CreatedRoomSize() == kSize, "F2 changes the setting, not the room that exists");
+    HostModeHookHandler(0x749C91)(&update);
+    Check(update.rdx == kSize, "an existing MultiSlot room keeps its size after F2");
+    UpdateMenuFrame(nullptr, false, outside);
+    HostModeHookHandler(0x742A9D)(&create);
+    Check(Stack64(frameMemory + 0x20) == 16 && CreatedRoomSize() == 16, "the next room follows the new setting");
+    // From the largest size F2 turns it OFF; the room search lists the same rooms either way.
+    InitHostMode(image, nullptr, kMaxPlayers, VK_F2, 0xB0, L"F2/LS");
+    UpdateMenuFrame(nullptr, false, outside);
+    UpdateMenuFrame(nullptr, true, outside);
+    UpdateMenuFrame(nullptr, false, outside);
+    CpuContext searchAfterF2{};
+    HostModeHookHandler(0x74AC8A)(&searchAfterF2);
+    Check(HostRoomSize() == 0 && searchAfterF2.rax == ((0x91ULL << 32) | (2 * kSearchTypeCenter - 0x91)),
+          "after 32 comes OFF, and the search still lists both kinds of room");
+    // The room update reads the lobby it updates, never the setting: a room this machine did not create (or one
+    // that is not the lobby it created) gets the game's own values while nothing says what it is.
+    InitHostMode(image, nullptr, kSize, VK_F2, 0xB0, L"F2/LS");
+    CpuContext other{};
+    other.r13 = FakeRoom("lobby-other").Address();
+    HostModeHookHandler(0x749C91)(&other);
+    Check(other.rdx == kVanillaPlayers, "ON: an unknown lobby is not made a MultiSlot room by this machine's setting");
+    NoteLobbyEntered(reinterpret_cast<void*>(0x10), reinterpret_cast<const void*>(0x20), "lobby-on", 0);
+    CpuContext joined{};
+    joined.r13 = created.Address();
+    HostModeHookHandler(0x749C91)(&joined);
+    HostModeHookHandler(0x749CBF)(&joined);
+    Check(joined.rdx == kVanillaPlayers && joined.rbx == 0x93,
+          "ON: a joined lobby EOS has no copy of keeps the game's values (lobbystate_test reads real ones)");
+    InitHostMode(image, nullptr, 0, VK_F2, 0xB0, L"F2/LS");
+    NoteLobbyEntered(reinterpret_cast<void*>(0x10), reinterpret_cast<const void*>(0x20), "lobby-on",
+                     static_cast<std::uint32_t>(kSize));
+    HostModeHookHandler(0x749C91)(&joined);
+    Check(joined.rdx == static_cast<std::uint64_t>(kSize),
+          "OFF: the MultiSlot lobby this machine created stays one after F2 (its creation, not the setting)");
+    NoteLobbyLeft();
+
+    // One room creation: the Steam lobby step decides, and the EOS lobby made right after it agrees even if F2
+    // was pressed in between; an EOS creation with no Steam step before it reads the setting itself.
+    UpdateMenuFrame(nullptr, true, outside);  // OFF -> 8
+    UpdateMenuFrame(nullptr, false, outside);
+    HostModeHookHandler(0x7435F7)(&steam);
+    UpdateMenuFrame(nullptr, true, outside);  // 8 -> 10 between the two lobbies
+    UpdateMenuFrame(nullptr, false, outside);
+    HostModeHookHandler(0x742A9D)(&create);
+    Check(steam.r8 == 8 && Stack64(frameMemory + 0x20) == 8 && CreatedRoomSize() == 8,
+          "Steam and EOS lobbies of one room get the same capacity");
+    HostModeHookHandler(0x742A9D)(&create);
+    Check(Stack64(frameMemory + 0x20) == 10 && CreatedRoomSize() == 10, "a lobby without a Steam step uses the current setting");
+
+    InitHostMode(image, nullptr, 0, VK_F2, 0xB0, L"F2/LS");
+
+    // Label texts.
+    Check(Compose(outside, 0, kSize) == L"F2/LS Player MOD :OFF" && Compose(outside, kSize, 0) == L"F2/LS 12Player MOD :ON",
+          "outside a room: the F2 setting");
+    // The weapon feature's words come first, in a room and outside; what does not fit after them gives way.
+    MenuContext weapons = outside;
+    weapons.weaponsNotice = L"F6 Page:Laser";
+    Check(Compose(weapons, 0, kSize) == L"F6 Page:Laser   F2/LS Player MOD :OFF", "weapons first outside a room");
+    MenuContext roomWeapons = Menu(true, true);
+    roomWeapons.weaponsNotice = L"ROOM WEAPONS :ON (2)";
+    Check(Compose(roomWeapons, 0, kSize) == L"ROOM WEAPONS :ON (2)   " + Size(kSize), "and in a room");
+    const std::wstring longNotice(kLabelChars + 10, L'W');
+    roomWeapons.weaponsNotice = longNotice.c_str();
+    Check(Compose(roomWeapons, 0, kSize) == longNotice.substr(0, kLabelChars - 1), "a notice too long is what is left");
+    Check(Compose(Menu(true, true), 0, kSize) == Size(kSize), "hosting a MultiSlot room: its size");
+    Check(Compose(Menu(true, true), kSize, 0) == Size(0), "hosting a normal room: OFF");
+    // The room's own kind and size, read from its lobby, win over what this machine created its last room as.
+    MenuContext readOn = Menu(true, true);
+    readOn.roomMode = static_cast<int>(LobbyKind::MultiSlot);
+    readOn.roomCapacity = 16;
+    Check(Compose(readOn, 0, kSize) == Size(16), "a MultiSlot lobby shows its own size");
+    readOn.roomMode = static_cast<int>(LobbyKind::Normal);
+    readOn.roomCapacity = 0;
+    Check(Compose(readOn, kSize, kSize) == Size(0), "a normal lobby shows OFF");
+    Check(Compose(Menu(true, false), kSize, kSize) == L" ",
+          "a guest with nothing to do here sees nothing");
+    // The copy armor guide follows whatever else the label carries, and is absent while it is not installed.
+    MenuContext copyingGuest = Menu(true, false);
+    copyingGuest.copyArmorHint = L"F4/LS";
+    Check(Compose(copyingGuest, 0, kSize) == L"F4/LS copy armor :OFF", "in a room, copy armor");
+    // The room panel keeps the real armor, so the number being given is shown here, with (Max) when it is
+    // this class's ceiling rather than what was found in the room.
+    copyingGuest.copyArmorTo = 2000;
+    Check(Compose(copyingGuest, 0, kSize) == L"F4/LS copy armor :2000", "the armor being given is shown");
+    copyingGuest.copyArmorAtMax = true;
+    Check(Compose(copyingGuest, 0, kSize) == L"F4/LS copy armor :2000(Max)", "and says so when it is the ceiling");
+    copyingGuest.copyArmorTo = 0;
+    copyingGuest.copyArmorAtMax = false;
+    copyingGuest.copyArmorHint = L"LS";
+    Check(Compose(copyingGuest, 0, kSize) == L"LS copy armor :OFF", "a pad button alone still names itself");
+    copyingGuest.copyArmorHint = L"";
+    Check(Compose(copyingGuest, 0, kSize) == L" ", "nothing installed, nothing shown");
+    MenuContext copyingHost = Menu(true, true);
+    copyingHost.copyArmorHint = L"F4/LS";
+    Check(Compose(copyingHost, 0, kSize) == Size(kSize) + L"   F4/LS copy armor :OFF", "the host also sees the room's own size");
+    MenuContext copyingOutside = Menu(false, false);
+    copyingOutside.copyArmorHint = L"F4/LS";
+    Check(Compose(copyingOutside, kSize, 0) == L"F2/LS " + Size(kSize),
+          "outside a room there is nothing to copy from, so the guide stays away");
+    wchar_t tiny[8]{};
+    Check(ComposeLabel(Menu(true, true), 0, kSize, tiny, 8) == 7 && tiny[7] == 0, "a short buffer is truncated, not overrun");
+
+    // The "a newer EDF6VR exists" line (updatecheck.h) goes on the end, and is the part that gives way
+    // when the field is full: the guides above it say what the buttons do right now, the notice does not.
+    SetUpdateNoticeForTest(L"NEW EDF6VR 2.0.1 → 2.1.0 - Update_EDF6VR.bat");
+    const std::wstring withNotice = Compose(Menu(false, false), kSize, 0);
+    const std::wstring modOn = Size(kSize);
+    Check(withNotice.find(modOn) != std::wstring::npos, "the controls still come first");
+    Check(withNotice.find(L"NEW EDF6VR") > withNotice.find(modOn), "the notice comes after them");
+    Check(withNotice.find(L"Update_EDF6VR.bat") != std::wstring::npos, "and says what to run");
+    wchar_t squeezed[32]{};
+    ComposeLabel(Menu(false, false), kSize, 0, squeezed, 32);
+    const std::wstring cut = squeezed;
+    Check(cut.find(modOn) != std::wstring::npos, "a full field keeps the controls");
+    Check(cut.find(L"Update_EDF6VR.bat") == std::wstring::npos, "and drops the notice, not the other way round");
+    SetUpdateNoticeForTest(L"");
+    Check(Compose(Menu(false, false), kSize, 0).find(L"NEW EDF6VR") == std::wstring::npos,
+          "with nothing to say the label is exactly as before");
+
+    // EDF6Coop's own version and update (dn::menuStatusText): outside rooms, after everything else.
+    const std::wstring controls = L"F2/LS " + Size(kSize);
+    const std::wstring vrNotice = L"NEW EDF6VR 2.0.1 → 2.1.0 - Update_EDF6VR.bat";
+    const std::wstring inRoomHost = Compose(Menu(true, true), 0, kSize);
+    const std::wstring inRoomGuest = Compose(Menu(true, false), 0, kSize);
+    SetPluginStatus("EDF6Coop 2.3.2 (updated from 2.3.1)");
+    Check(Compose(Menu(false, false), kSize, 0) == controls + L"   EDF6Coop 2.3.2 (updated from 2.3.1)",
+          "outside a room the label says which version runs and that it was updated");
+    // The VR notice asks the player to run something, so it keeps its place and the status is what gives way.
+    SetUpdateNoticeForTest(vrNotice.c_str());
+    Check(Compose(Menu(false, false), kSize, 0).starts_with(controls + L"   " + vrNotice),
+          "the EDF6VR notice comes before the status, whole");
+    SetUpdateNoticeForTest(L"");
+    Check(Compose(Menu(true, true), 0, kSize) == inRoomHost && Compose(Menu(true, false), 0, kSize) == inRoomGuest,
+          "in a room the field belongs to the room's size and the copy armor guide");
+    std::array<wchar_t, 32> narrow{};
+    ComposeLabel(Menu(false, false), kSize, 0, narrow.data(), narrow.size());
+    Check(std::wstring(narrow.data()).starts_with(controls), "a full field keeps the size before the version");
+    SetPluginStatus("");
+    Check(Compose(Menu(false, false), kSize, 0) == L"F2/LS " + Size(kSize), "no status, no text");
+
+    // A join the direct-link part refused (dn::tellRoomRefused): outside rooms, right after the controls and before
+    // the status, for kRoomNoticeMs; in a room never, and entering one clears it.
+    const char* refused = "Room refused: host's All Forces is newer, update All Forces";
+    const std::uint64_t now = GetTickCount64();
+    Check(RoomNotice(now).empty(), "no refused join, no notice");
+    SetRoomNoticeAt(refused, now);
+    Check(RoomNotice(now + kRoomNoticeMs - 1) == L"Room refused: host's All Forces is newer, update All Forces" &&
+              RoomNotice(now + kRoomNoticeMs).empty(),
+          "a refused join is told for kRoomNoticeMs, then no longer");
+    SetRoomNotice(refused);
+    Check(Compose(Menu(false, false), kSize, 0) ==
+              controls + L"   Room refused: host's All Forces is newer, update All Forces",
+          "outside a room the label says why the join was refused");
+    SetPluginStatus("EDF6Coop 2.7.0");
+    SetRoomNotice("Room refused: host's All Forces is older");
+    Check(Compose(Menu(false, false), kSize, 0) == controls + L"   Room refused: host's All Forces is older   EDF6Coop 2.7.0",
+          "before the version");
+    SetRoomNotice(refused);
+    SetPluginStatus("EDF6Coop 2.7.0 (update check failed)");
+    Check(Compose(Menu(false, false), kSize, 0).starts_with(controls + L"   Room refused: host's All Forces is newer, update All Forces"),
+          "a full field keeps the whole notice and cuts the status");
+    Check(Compose(Menu(true, false), 0, kSize) == inRoomGuest, "in a room it is not shown");
+    SetPluginStatus("");
+    SetRoomNotice("");
+    Check(RoomNotice(GetTickCount64()).empty() && Compose(Menu(false, false), kSize, 0) == L"F2/LS " + Size(kSize),
+          "cleared, the label is as before");
+
+    // Menu frame updates write the label through the game's functions, once per change.
+    wchar_t iniPath[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, iniPath);
+    wcscat_s(iniPath, L"multislot_hostmode_test.ini");
+    DeleteFileW(iniPath);
+    // An INI from 2.2: its EightPlayerRooms goes once RoomSize is saved (plugin.cpp reads RoomSize first).
+    WritePrivateProfileStringW(L"MultiSlot", L"EightPlayerRooms", L"1", iniPath);
+    InitHostMode(image, iniPath, 0, VK_F2, 0xB0, L"F2/LS");
+    int frameA = 0, frameB = 0;
+    UpdateMenuFrame(&frameA, false, outside);
+    Check(indexCalls == 1 && lookedUp == L"MSLabel" && lookupFrame == &frameA && requestedIndex == 3, "label field looked up by name");
+    Check(setTextCalls == 1 && shown == L"F2/LS " + Size(0), "OFF label shown");
+    Check(fieldControl.uses == 1 && destroyed == 0, "the component reference is returned");
+    UpdateMenuFrame(&frameA, false, outside);
+    Check(setTextCalls == 1, "unchanged label is not rewritten every frame");
+    UpdateMenuFrame(&frameA, true, outside);
+    Check(HostRoomSize() == 8 && setTextCalls == 2 && shown == L"F2/LS " + Size(8), "F2 turns it on and the label follows");
+    Check(GetPrivateProfileIntW(L"MultiSlot", L"RoomSize", 0, iniPath) == 8 &&
+              static_cast<int>(GetPrivateProfileIntW(L"MultiSlot", L"EightPlayerRooms", static_cast<UINT>(-1), iniPath)) == -1,
+          "the size is saved, and the old setting is gone");
+    UpdateMenuFrame(&frameA, true, outside);
+    Check(HostRoomSize() == 8, "holding F2 switches once");
+    UpdateMenuFrame(&frameA, false, Menu(true, true));
+    UpdateMenuFrame(&frameA, true, Menu(true, true));
+    Check(HostRoomSize() == 8 && shown == Size(0), "in a room F2 does nothing; the host sees the room's setting");
+    UpdateMenuFrame(&frameA, false, Menu(true, false));
+    Check(shown == L" ", "a guest has nothing to do here");
+    UpdateMenuFrame(&frameB, false, outside);
+    Check(lookupFrame == &frameB && shown == L"F2/LS " + Size(8), "another frame gets its own label");
+    const int before = setTextCalls;
+    for (int i = 0; i < 130; ++i) UpdateMenuFrame(&frameB, false, outside);
+    Check(setTextCalls == before + 1, "the label is re-applied every 120 updates (frames can be rebuilt at the same address)");
+    UpdateMenuFrame(&frameB, true, outside);
+    Check(HostRoomSize() == 10 && GetPrivateProfileIntW(L"MultiSlot", L"RoomSize", 0, iniPath) == 10, "F2 again: the next size, saved");
+    indexResult = -1;
+    const int calls = setTextCalls;
+    int frameC = 0;
+    UpdateMenuFrame(&frameC, false, outside);
+    Check(setTextCalls == calls, "a frame without MSLabel is left alone");
+    Check(fieldControl.uses == 1 && destroyed == 0, "no reference leaked or dropped");
+    DeleteFileW(iniPath);
+
+    VirtualFree(image, 0, MEM_RELEASE);
+    if (failures) {
+        std::printf("%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("host mode and menu label verified\n");
+    return 0;
+}

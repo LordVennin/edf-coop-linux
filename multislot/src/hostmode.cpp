@@ -1,0 +1,432 @@
+#include "hostmode.h"
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <Windows.h>
+
+#include <atomic>
+#include <cstring>
+#include <cwchar>
+
+#include "armor.h"
+#include "updatecheck.h"
+#include "identity.h"
+#include "crashlog.h"
+#include "lobbystate.h"
+#include "log.h"
+#include "mission.h"
+#include "patches.h"
+
+namespace multislot {
+namespace {
+
+// Offsets inside the game this module relies on (EDF.dll 678CCB46); checked by the tests.
+constexpr std::uint32_t kSessionHolder = 0x20B2AC0;    // session holder; object at holder-0x98, session at +0xC0
+constexpr std::uint32_t kOnlineManager = 0x20B2AC8;
+constexpr std::uint32_t kIsRoomHost = 0x787370;         // IsRoomHost(): (online manager) -> bool
+constexpr std::uint32_t kMainFrameOnUpdate = 0x8C12B0;  // HUiMainFrame::OnUpdate(this, context)
+constexpr std::uint32_t kComponentIndex = 0x839600;     // HUiLayout: (this, const std::wstring& name) -> index or -1
+constexpr std::uint32_t kTextComponent = 0x8859C0;      // HUiLayout: (this, shared_ptr<HUiTextField>* out, index)
+constexpr std::uint32_t kSetText = 0x863690;            // HUiTextField: (this, const wchar_t*)
+constexpr int kRefreshUpdates = 120;                    // re-apply the label every ~2 s (frames can be recreated)
+
+unsigned char* game = nullptr;
+using OnUpdateFn = std::uint64_t(__fastcall*)(void*, void*);
+OnUpdateFn nextOnUpdate = nullptr;  // the game's HUiMainFrame::OnUpdate, or a hook chained onto its slot first
+wchar_t iniFile[MAX_PATH]{};
+std::atomic<int> roomSize{0};     // the setting: rooms created now are for this many, 0 = normal rooms
+std::atomic<int> createdSize{0};  // what this machine created its last room as, 0 = a normal room
+std::atomic<bool> steamLobbyCaptured{false};  // the Steam lobby step took the setting for the room being created
+
+// Everything below the hooks runs on the game's UI thread (HUiMainFrame::OnUpdate).
+bool keyWasDown = false;
+wchar_t lastLoggedLabel[kLabelChars]{};  // every change of the label is logged, the same text once
+
+struct FrameState {
+    void* frame = nullptr;
+    bool written = false;
+    wchar_t label[kLabelChars]{};
+    int updates = 0;
+};
+FrameState frames[4];
+int nextFrame = 0;
+
+struct ControlBlock;
+struct ControlBlockVtable {
+    void(__fastcall* destroy)(ControlBlock*);
+    void(__fastcall* deleteThis)(ControlBlock*);
+};
+struct ControlBlock {
+    ControlBlockVtable* vtable;
+    long uses;
+    long weaks;
+};
+struct SharedPtr {
+    void* object;
+    ControlBlock* control;
+};
+// MSVC std::wstring holding at most 7 characters in place.
+struct ShortWideString {
+    wchar_t text[8];
+    std::uint64_t size;
+    std::uint64_t capacity;
+};
+
+void Release(SharedPtr& pointer) {
+    ControlBlock* control = pointer.control;
+    pointer = {};
+    if (control && InterlockedDecrement(&control->uses) == 0) {
+        control->vtable->destroy(control);
+        if (InterlockedDecrement(&control->weaks) == 0) control->vtable->deleteThis(control);
+    }
+}
+
+bool InRoomSession() {
+    return Probing([&]() -> bool {
+        __try {
+            std::uint64_t holder = 0;
+            std::memcpy(&holder, game + kSessionHolder, sizeof(holder));
+            if (!holder) return false;
+            return *reinterpret_cast<const std::uint64_t*>(static_cast<std::uintptr_t>(holder - 0x98 + 0xC0)) != 0;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    });
+}
+
+bool RoomHost() {
+    std::uint64_t manager = 0;
+    std::memcpy(&manager, game + kOnlineManager, sizeof(manager));
+    using IsRoomHostFn = bool(__fastcall*)(void*);
+    return reinterpret_cast<IsRoomHostFn>(game + kIsRoomHost)(reinterpret_cast<void*>(static_cast<std::uintptr_t>(manager)));
+}
+
+// Test harness key (mission.h): steps the ghost player count while the menu frame is up, so a mission
+// started alone can be tried with 5, 6, 7 and 8 players without restarting the game.
+constexpr int kGhostKey = 0x77;  // VK_F8
+bool ghostKeyWasDown = false;
+bool copyArmorKeyWasDown = false;
+int acceptKey = 0;
+int pageKey = 0;
+WeaponFeatureFrame weaponFeatureFrame = nullptr;
+bool acceptKeyWasDown = false;
+bool pageKeyWasDown = false;
+int hostModeKey = 0;
+std::uint32_t hostModePad = 0;
+wchar_t hostModeHint[24]{};
+
+bool KeyDown(int key) {
+    const HWND window = GetForegroundWindow();
+    if (!window) return false;
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    return process == GetCurrentProcessId() && (GetAsyncKeyState(key) & 0x8000) != 0;
+}
+
+// Writes the label into the frame's MSLabel field; false when this layout has none.
+bool ShowLabel(void* frame, const wchar_t* text) {
+    ShortWideString name{L"MSLabel", 7, 7};  // on the stack like the game's own lookups (8C0A6A)
+    using IndexFn = int(__fastcall*)(void*, const ShortWideString*);
+    using TextComponentFn = SharedPtr*(__fastcall*)(void*, SharedPtr*, int);
+    using SetTextFn = void(__fastcall*)(void*, const wchar_t*);
+    const int index = reinterpret_cast<IndexFn>(game + kComponentIndex)(frame, &name);
+    if (index < 0) return false;
+    SharedPtr field{};
+    reinterpret_cast<TextComponentFn>(game + kTextComponent)(frame, &field, index);
+    const bool shown = field.object != nullptr;
+    if (shown) reinterpret_cast<SetTextFn>(game + kSetText)(field.object, text);
+    Release(field);
+    return shown;
+}
+
+FrameState& StateFor(void* frame) {
+    for (auto& state : frames)
+        if (state.frame == frame) return state;
+    FrameState& state = frames[nextFrame];
+    nextFrame = (nextFrame + 1) % 4;
+    state = FrameState{};
+    state.frame = frame;
+    return state;
+}
+
+// RoomSize replaces 2.2's EightPlayerRooms, which goes so that one setting is left to read (plugin.cpp).
+void Save(int size) {
+    if (!iniFile[0]) return;
+    wchar_t text[8]{};
+    _snwprintf_s(text, _TRUNCATE, L"%d", size);
+    WritePrivateProfileStringW(L"MultiSlot", L"RoomSize", text, iniFile);
+    WritePrivateProfileStringW(L"MultiSlot", L"EightPlayerRooms", nullptr, iniFile);
+}
+
+
+// Room creation first makes the Steam lobby that joiners enter before the EOS lobby (7435F7 `mov r8d, 4`,
+// cMaxMembers of ISteamMatchmaking::CreateLobby): the room takes the setting here, and the EOS lobby created
+// next uses the same value even if F2 is pressed in between.
+void SteamCreateCapacityHandler(CpuContext* context) {
+    const int size = roomSize.load();
+    createdSize.store(size);
+    steamLobbyCaptured.store(true);
+    context->r8 = static_cast<std::uint64_t>(SteamLobbyCapacity(size));
+}
+
+// Lobby create options (742A9D `mov qword [rbp-0x60], 4`, MaxLobbyMembers). Without a Steam lobby step before
+// it (not seen on Steam, but kept safe), the room takes the setting now.
+void CreateCapacityHandler(CpuContext* context) {
+    const int size = steamLobbyCaptured.exchange(false) ? createdSize.load() : roomSize.load();
+    createdSize.store(size);
+    const auto capacity = static_cast<std::uint64_t>(EosLobbyCapacity(size));
+    std::memcpy(reinterpret_cast<void*>(static_cast<std::uintptr_t>(context->rbp - 0x60)), &capacity, sizeof(capacity));
+    if (size)
+        Log("HOST creating a MultiSlot room for %d players (%dPlayer MOD ON; Steam lobby for %d, EOS lobby for %d%s)",
+            size, size, SteamLobbyCapacity(size), EosLobbyCapacity(size),
+            size > kEosLobbyMembers ? ", the rest are the plugin's" : "");
+    else
+        Log("HOST creating a normal %d-player room (Player MOD OFF)", kVanillaPlayers);
+}
+
+// Lobby create options complete (742AF3, after the voice chat setting chose bEnableRTCRoom [rbp-0x44] and
+// LocalRTCOptions [rbp-0x40]). Epic refuses a voice chat room for more than kVoiceRoomMaxPlayers, and the room
+// would not be created at all ("cannot join the room"): a larger one is created without it. The game's
+// GetRTCRoomName then gives an empty name (12BD007) and its voice chat stays silent in that room.
+void CreateVoiceRoomHandler(CpuContext* context) {
+    const int size = createdSize.load();
+    if (size <= kVoiceRoomMaxPlayers) return;
+    auto* options = reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(context->rbp - 0x70));
+    std::int32_t rtc = 0;
+    std::memcpy(&rtc, options + 0x2C, sizeof(rtc));
+    if (!rtc) return;
+    const std::int32_t off = 0;
+    const std::uint64_t noOptions = 0;
+    std::memcpy(options + 0x2C, &off, sizeof(off));
+    std::memcpy(options + 0x30, &noOptions, sizeof(noOptions));
+    Log("HOST the %d-player room is created without Epic's voice chat room (Epic allows one only up to %d players): "
+        "no in-game voice chat in it", size, kVoiceRoomMaxPlayers);
+}
+
+// Room update (749C91 `mov edx, 4` before SetMaxMembers; the room object in r13). Whoever updates the lobby -
+// its creator, or a member EOS made its owner - keeps the lobby's own kind and capacity (lobbystate.h). The
+// setting this machine created its last room with says nothing about a room it joined.
+void UpdateCapacityHandler(CpuContext* context) {
+    const RoomUpdate keep = DecideRoomUpdate(static_cast<std::uintptr_t>(context->r13));
+    context->rdx = keep.kind == LobbyKind::MultiSlot ? static_cast<std::uint64_t>(EosLobbyCapacity(keep.capacity))
+                                                     : kVanillaPlayers;
+}
+
+// Room update: the SEARCH_TYPE published for the room kind (`mov ebx, 0x9x`), mirrored in MultiSlot rooms.
+template <std::uint32_t Vanilla>
+void SearchTypeHandler(CpuContext* context) {
+    const RoomUpdate keep = DecideRoomUpdate(static_cast<std::uintptr_t>(context->r13));
+    context->rbx = keep.kind == LobbyKind::MultiSlot ? 2 * kSearchTypeCenter - Vanilla : Vanilla;
+}
+
+// Room search (74AC50 `movabs rax, (high << 32) | 0x91`): the SEARCH_TYPE range asked for per room kind, normal
+// and MultiSlot rooms alike (hostmode.h SearchTypeRange).
+template <std::uint32_t High>
+void SearchRangeHandler(CpuContext* context) {
+    context->rax = SearchTypeRange(High);
+}
+
+}  // namespace
+
+void InitHostMode(unsigned char* gameBase, const wchar_t* iniPath, int size, int key, std::uint32_t padButton,
+                  const wchar_t* hint) {
+    hostModeKey = key;
+    hostModePad = padButton;
+    hostModeHint[0] = 0;
+    if (hint) {
+        const std::size_t length = wcsnlen(hint, 24);
+        if (length < 24) wmemcpy(hostModeHint, hint, length + 1);
+    }
+    game = gameBase;
+    nextOnUpdate = gameBase ? reinterpret_cast<OnUpdateFn>(gameBase + kMainFrameOnUpdate) : nullptr;
+    iniFile[0] = 0;
+    if (iniPath && wcslen(iniPath) < MAX_PATH) wmemcpy(iniFile, iniPath, wcslen(iniPath) + 1);
+    roomSize.store(ValidRoomSize(size) ? size : 0);
+    createdSize.store(0);
+    steamLobbyCaptured.store(false);
+    keyWasDown = false;
+    for (auto& state : frames) state = FrameState{};
+}
+
+int HostRoomSize() { return roomSize.load(); }
+
+int CreatedRoomSize() { return createdSize.load(); }
+
+// "12Player MOD :ON" for a size, "Player MOD :OFF" for none.
+void SizeText(int size, wchar_t (&out)[24]) {
+    if (size)
+        _snwprintf_s(out, _TRUNCATE, L"%dPlayer MOD :ON", size);
+    else
+        _snwprintf_s(out, _TRUNCATE, L"Player MOD :OFF");
+}
+
+std::size_t ComposeLabel(const MenuContext& context, int setting, int created, wchar_t* out, std::size_t outChars) {
+    if (!out || !outChars) return 0;
+    out[0] = 0;
+    // The room's size as its lobby says, once read; until then what this machine created its room as.
+    const int room = context.roomMode >= 0 ? (context.roomMode != 0 ? context.roomCapacity : 0) : created;
+    wchar_t size[24]{};
+    // _TRUNCATE: a text that does not fit is cut off (and still terminated).
+    if (!context.inRoom) {
+        SizeText(setting, size);
+        _snwprintf_s(out, outChars, _TRUNCATE, L"%ls%s%s", context.hostModeHint ? context.hostModeHint : L"",
+                     context.hostModeHint && context.hostModeHint[0] ? L" " : L"", size);
+    } else {
+        // The host sees the room's own setting, which nothing here can change but is worth knowing. A guest
+        // sees only what the inputs do here: copy armor.
+        SizeText(room, size);
+        if (context.roomHost) _snwprintf_s(out, outChars, _TRUNCATE, L"%s", size);
+    }
+    // "copy armor" (armor.h): only in a room, where there is something to copy from and where its inputs work.
+    if (context.inRoom && context.copyArmorHint && context.copyArmorHint[0]) {
+        // The room panel keeps this player's real armor, so the number they are being given goes here.
+        wchar_t copy[48]{};
+        if (context.copyArmorTo > 0)
+            _snwprintf_s(copy, _TRUNCATE, L"%s%ls copy armor :%d%s", out[0] ? L"   " : L"", context.copyArmorHint,
+                         context.copyArmorTo, context.copyArmorAtMax ? L"(Max)" : L"");
+        else
+            _snwprintf_s(copy, _TRUNCATE, L"%s%ls copy armor :%s", out[0] ? L"   " : L"", context.copyArmorHint,
+                         CopyArmor() ? L"ON" : L"OFF");
+        wcsncat_s(out, outChars, copy, _TRUNCATE);
+    }
+    // A join just refused (updatecheck.h RoomNotice), outside rooms: what the player tried last and why it failed.
+    // Before the EDF6VR notice and the status, which say nothing about it.
+    if (!context.inRoom)
+        if (const std::wstring refused = RoomNotice(GetTickCount64()); !refused.empty())
+            wcsncat_s(out, outChars, ((out[0] ? L"   " : L"") + refused).c_str(), _TRUNCATE);
+    // Last on purpose. The field holds 96 characters and the guides above tell the player what the
+    // buttons do right now; if something has to be cut it should be this, so the notice is appended with
+    // _TRUNCATE after everything else rather than competing with it.
+    if (const wchar_t* update = UpdateNotice(); update && update[0]) {
+        wchar_t line[kLabelChars]{};
+        _snwprintf_s(line, _TRUNCATE, L"%s%ls", out[0] ? L"   " : L"", update);
+        wcsncat_s(out, outChars, line, _TRUNCATE);
+    }
+    // This plugin's version and its update (updatecheck.h), outside rooms. After the EDF6VR notice, which asks
+    // the player to run something: when the field is full, this is what gives way.
+    if (const std::wstring status = context.inRoom ? std::wstring() : PluginStatus(); !status.empty())
+        wcsncat_s(out, outChars, ((out[0] ? L"   " : L"") + status).c_str(), _TRUNCATE);
+    // Test harness: the players a mission started alone would have (hidden while it is off).
+    if (context.ghosts > 0) {
+        wchar_t ghosts[24]{};
+        _snwprintf_s(ghosts, _TRUNCATE, L"%sF8 Ghosts :%d", out[0] ? L"   " : L"", context.ghosts);
+        wcsncat_s(out, outChars, ghosts, _TRUNCATE);
+    }
+    // An empty text field keeps no text object, so a space stands for nothing.
+    // The weapon feature (hostdatanet.h) first, in a room and outside: what the player's game is using. Whatever
+    // does not fit after it is what gives way.
+    if (context.weaponsNotice && context.weaponsNotice[0]) {
+        const std::wstring rest = out;
+        _snwprintf_s(out, outChars, _TRUNCATE, L"%ls%ls%ls", context.weaponsNotice, rest.empty() ? L"" : L"   ",
+                     rest.c_str());
+    }
+    if (!out[0]) _snwprintf_s(out, outChars, _TRUNCATE, L" ");
+    return wcslen(out);
+}
+
+void UpdateMenuFrame(void* frame, bool keyDown, const MenuContext& context) {
+    const bool pressed = keyDown && !keyWasDown;
+    keyWasDown = keyDown;
+    // In a room the last refused join is over: it is not shown again once the player is back outside.
+    if (context.inRoom) SetRoomNotice("");
+    if (pressed && !context.inRoom) {
+        const int previous = roomSize.load(), size = NextRoomSize(previous);
+        roomSize.store(size);
+        Save(size);
+        if (size)
+            Log("MENU F2: %dPlayer MOD ON - rooms you create are MultiSlot rooms for %d players (%s)", size, size,
+                iniFile[0] ? "saved" : "not saved");
+        else
+            Log("MENU F2: Player MOD OFF - rooms you create are normal 4-player rooms (%s)", iniFile[0] ? "saved" : "not saved");
+    }
+    if (!frame) return;
+    wchar_t label[kLabelChars]{};
+    ComposeLabel(context, roomSize.load(), createdSize.load(), label, kLabelChars);
+    FrameState& state = StateFor(frame);
+    if (state.written && std::wcscmp(state.label, label) == 0 && ++state.updates < kRefreshUpdates) return;
+    state.updates = 0;
+    state.written = true;
+    std::wmemcpy(state.label, label, kLabelChars);
+    // The title (lyt_SlotFrame) and result (lyt_ResultFrame) screens are HUiMainFrames too and have no MSLabel,
+    // so a frame without one is normal; the log only records that the label reached a menu frame.
+    if (!ShowLabel(frame, label) || std::wcscmp(lastLoggedLabel, label) == 0) return;
+    std::wmemcpy(lastLoggedLabel, label, kLabelChars);
+    Log("MENU label shown: \"%ls\"", label);
+}
+
+MidHandler HostModeHookHandler(std::uint32_t rva) {
+    switch (rva) {
+        case 0x7435F7: return &SteamCreateCapacityHandler;
+        case 0x742A9D: return &CreateCapacityHandler;
+        case 0x742AF3: return &CreateVoiceRoomHandler;
+        case 0x749C91: return &UpdateCapacityHandler;
+        case 0x749CBF: return &SearchTypeHandler<0x93>;
+        case 0x749CC6: return &SearchTypeHandler<0x92>;
+        case 0x749CCD: return &SearchTypeHandler<0x94>;
+        case 0x749CD4: return &SearchTypeHandler<0x91>;
+        case 0x74AC69: return &SearchRangeHandler<0x93>;
+        case 0x74AC74: return &SearchRangeHandler<0x92>;
+        case 0x74AC7F: return &SearchRangeHandler<0x94>;
+        case 0x74AC8A: return &SearchRangeHandler<0x91>;
+        default: return nullptr;
+    }
+}
+
+void SetWeaponFeature(int accept, int page, WeaponFeatureFrame frame) {
+    acceptKey = accept;
+    pageKey = page;
+    weaponFeatureFrame = frame;
+}
+
+void ChainMainFrameOnUpdate(std::uint64_t next) {
+    nextOnUpdate = reinterpret_cast<OnUpdateFn>(static_cast<std::uintptr_t>(next));
+}
+
+std::uint64_t MainFrameOnUpdateHook(void* frame, void* context) {
+    const std::uint64_t result = nextOnUpdate(frame, context);
+    PollIdentity();  // the plugin loads before the game signs in, so this is asked from here until it answers
+    if (CopyArmorKey() || CopyArmorPad()) {
+        const bool down = (KeyDown(CopyArmorKey()) || PadButtonDown(CopyArmorPad())) && InRoomSession();
+        if (down && !copyArmorKeyWasDown) SetCopyArmor(!CopyArmor());
+        copyArmorKeyWasDown = down;
+    }
+    if (GhostHarness()) {
+        const bool down = KeyDown(kGhostKey);
+        if (down && !ghostKeyWasDown) {
+            const int next = NextGhostCount(GhostPlayers());
+            SetGhostPlayers(next);
+            Log("MENU F8: ghost players %d (a mission started alone in your own room gets %d player(s))", next, next + 1);
+        }
+        ghostKeyWasDown = down;
+    }
+    MenuContext menu{};
+    menu.inRoom = InRoomSession();
+    std::wstring weaponsNotice;
+    if (weaponFeatureFrame) {
+        const bool accept = acceptKey && KeyDown(acceptKey) && menu.inRoom;
+        const bool page = pageKey && KeyDown(pageKey);
+        weaponsNotice = weaponFeatureFrame(menu.inRoom, accept && !acceptKeyWasDown, page && !pageKeyWasDown);
+        acceptKeyWasDown = accept;
+        pageKeyWasDown = page;
+    }
+    menu.weaponsNotice = weaponsNotice.c_str();
+    // Out of a room there is nobody to copy from, and an offline mission must not keep the last room's
+    // armor: the room screen is the only thing that recomputes it, and it stops running when the room goes.
+    if (!menu.inRoom) ForgetRoom();
+    // The game's IsRoomHost turns false while its creator is still in the room (EOS handed the lobby to
+    // someone else): the creator still sees the room's kind, which is read from the lobby.
+    menu.roomHost = menu.inRoom && (RoomHost() || CreatedCurrentLobby());
+    menu.roomMode = menu.inRoom ? static_cast<int>(CurrentLobbyKind()) : -1;
+    menu.roomCapacity = menu.inRoom ? CurrentLobbyCapacity() : 0;
+    menu.ghosts = GhostHarness() ? GhostPlayers() : 0;
+    // Only what can be done here: the setting is switched outside a room, copy armor inside one. ComposeLabel
+    // leaves each out where it does not apply.
+    menu.copyArmorHint = CopyArmorHint();
+    menu.copyArmorTo = CopyArmorTo();
+    menu.copyArmorAtMax = CopyArmorAtMax();
+    menu.hostModeHint = hostModeHint;
+    UpdateMenuFrame(frame, KeyDown(hostModeKey) || PadButtonDown(hostModePad), menu);
+    return result;
+}
+
+}  // namespace multislot
